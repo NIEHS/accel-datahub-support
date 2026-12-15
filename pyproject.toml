@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "accel-datahub"
+version = "0.1.0"
+description = "Python support for Accel DataHub evaluation"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+dependencies = [
+    "acryl-datahub>=0.13.0",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+accel-datahub-glossary = "accel_datahub.glossary:main"
+accel-datahub-load-glossary = "accel_datahub.loader:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
