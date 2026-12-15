@@ -32,6 +32,13 @@ The package can ingest an existing DataHub business-glossary YAML file:
 accel-datahub-load-glossary glossary.yml
 ```
 
+You can also pass a directory to load every `.yml` and `.yaml` file in it
+(non-recursively, in filename order):
+
+```bash
+accel-datahub-load-glossary /path/to/glossaries/
+```
+
 By default, the loader connects to `http://localhost:8080`. Set
 `DATAHUB_GMS_URL` to override the endpoint and `DATAHUB_GMS_TOKEN` to provide an
 access token. Constructor properties are also available through
@@ -47,4 +54,26 @@ from accel_datahub.loader import load_glossary
 
 config = DataHubConfig(server="https://datahub.example.com/gms", token="...")
 load_glossary("glossary.yml", config)
+```
+
+## Load HEW LinkML entities into DataHub
+
+Convert the full LinkML schema and all YAML modules in its `modules/` directory
+into DataHub domains, entity datasets, and entity properties. Pass either the
+entry schema or the modules directory:
+
+```bash
+accel-datahub-linkml-entities /path/to/hew-model/schema/hew.yaml
+accel-datahub-linkml-entities /path/to/hew-model/schema/modules/
+```
+
+LinkML modules become DataHub domains. LinkML classes become DataHub entity
+datasets, and class-owned or inherited slots become dataset schema properties.
+Each LinkML enum becomes a glossary node with its permissible values as terms;
+enum-valued schema properties are associated with those terms.
+Use `--output` to write the DataHub metadata proposals as JSON Lines without
+sending them to DataHub:
+
+```bash
+accel-datahub-linkml-entities hew.yaml --output hew-datahub-mcp.jsonl
 ```

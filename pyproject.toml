@@ -21,6 +21,7 @@ dependencies = [
 [project.scripts]
 accel-datahub-glossary = "accel_datahub.glossary:main"
 accel-datahub-load-glossary = "accel_datahub.loader:main"
+accel-datahub-linkml-entities = "accel_datahub.linkml_entities:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
