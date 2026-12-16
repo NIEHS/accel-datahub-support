@@ -24,13 +24,14 @@ class GeospatialJsonLdCrosswalk:
         """Return JSON-serializable DataHub MCP proposals for the JSON-LD input."""
         from datahub.emitter.mcp import MetadataChangeProposalWrapper
         from datahub.metadata.schema_classes import (
+            DatasetKeyClass,
+            DatasetPropertiesClass,
             DomainAssociationClass,
             DomainsClass,
             GlossaryNodeInfoClass,
             GlossaryNodeKeyClass,
-            GlossaryRelatedTermsClass,
-            GlossaryTermInfoClass,
-            GlossaryTermKeyClass,
+            StatusClass,
+            SubTypesClass,
         )
 
         raw_documents = self._documents(document)
@@ -69,7 +70,7 @@ class GeospatialJsonLdCrosswalk:
         nodes = {
             record["@id"]: record for record in records if self._is_collection(record)
         }
-        terms_by_id = {
+        resources_by_id = {
             record["@id"]: record
             for record in records
             if not self._is_collection(record)
@@ -112,55 +113,60 @@ class GeospatialJsonLdCrosswalk:
                 )
             )
 
-        parent_by_term: dict[str, str | None] = {}
-        for source_id, record in terms_by_id.items():
-            parent_ids = set(memberships.get(source_id, set()))
+        collections_by_resource: dict[str, list[str]] = {}
+        for source_id, record in resources_by_id.items():
+            collection_ids = set(memberships.get(source_id, set()))
             for field in ("collection", "collection_id", "category", "parent_node"):
-                parent_ids.update(self._refs(record.get(field)))
-            if len(parent_ids) > 1:
-                raise ValueError(
-                    f"Glossary term {source_id!r} maps to multiple parent nodes; "
-                    "DataHub glossary terms support one parent node."
-                )
-            parent_id = next(iter(parent_ids), None)
-            parent_by_term[source_id] = parent_id
-            if parent_id is not None and parent_id not in nodes:
-                nodes[parent_id] = {
-                    "@id": parent_id,
-                    "name": self._local_name(parent_id),
+                collection_ids.update(self._refs(record.get(field)))
+            collections_by_resource[source_id] = sorted(collection_ids)
+            for collection_id in sorted(collection_ids):
+                if collection_id in nodes:
+                    continue
+                nodes[collection_id] = {
+                    "@id": collection_id,
+                    "name": self._local_name(collection_id),
                     "description": (
-                        f"HEW geospatial category {self._local_name(parent_id)}."
+                        f"HEW geospatial category "
+                        f"{self._local_name(collection_id)}."
                     ),
                 }
-                node_id = self._stable_id("hew-category", parent_id)
+                node_id = self._stable_id("hew-category", collection_id)
                 proposals.extend(
                     MetadataChangeProposalWrapper.construct_many(
-                        self._node_urn(parent_id),
+                        self._node_urn(collection_id),
                         [
                             GlossaryNodeKeyClass(name=node_id),
                             GlossaryNodeInfoClass(
                                 id=node_id,
-                                name=nodes[parent_id]["name"],
-                                definition=nodes[parent_id]["description"],
-                                customProperties={"jsonld_id": parent_id},
+                                name=nodes[collection_id]["name"],
+                                definition=nodes[collection_id]["description"],
+                                customProperties={"jsonld_id": collection_id},
                             ),
                         ],
                     )
                 )
 
-        for source_id, record in terms_by_id.items():
+        for source_id, record in resources_by_id.items():
             title = record.get("title") or record.get("name") or self._local_name(source_id)
             description = record.get("description") or (
                 f"HEW geospatial resource {title}."
             )
-            term_id = self._stable_id("hew-geospatial", source_id)
-            parent_id = parent_by_term[source_id]
-            parent_node = self._node_urn(parent_id) if parent_id else None
+            dataset_name = (
+                "hew.GeospatialResource."
+                f"{self._stable_id('hew-geospatial', source_id)}"
+            )
+            dataset_urn = self._dataset_urn(dataset_name)
 
             custom_properties: dict[str, str] = {
                 "jsonld_id": source_id,
+                "linkml_class": "GeospatialResource",
                 "datahub_entity_class": "GeospatialResource",
             }
+            collection_urns = sorted(
+                self._node_urn(item) for item in collections_by_resource[source_id]
+            )
+            if collection_urns:
+                custom_properties["collection_urns"] = json.dumps(collection_urns)
             types = record.get("@type", [])
             if not isinstance(types, list):
                 types = [types]
@@ -183,9 +189,6 @@ class GeospatialJsonLdCrosswalk:
                 "parent_node",
                 "parent_category",
                 "parent_collection",
-                "related_resources",
-                "related_mappings",
-                "related_terms",
             }
             for key, value in record.items():
                 if key not in excluded and value is not None:
@@ -195,17 +198,25 @@ class GeospatialJsonLdCrosswalk:
 
             proposals.extend(
                 MetadataChangeProposalWrapper.construct_many(
-                    self._term_urn(source_id),
+                    self._legacy_term_urn(source_id),
+                    [StatusClass(removed=True)],
+                )
+            )
+            proposals.extend(
+                MetadataChangeProposalWrapper.construct_many(
+                    dataset_urn,
                     [
-                        GlossaryTermKeyClass(name=term_id),
-                        GlossaryTermInfoClass(
-                            id=term_id,
-                            name=str(title),
-                            definition=str(description),
-                            termSource="EXTERNAL",
-                            customProperties=custom_properties,
-                            parentNode=parent_node,
+                        DatasetKeyClass(
+                            platform="urn:li:dataPlatform:linkml",
+                            name=dataset_name,
+                            origin="PROD",
                         ),
+                        DatasetPropertiesClass(
+                            name=str(title),
+                            description=str(description),
+                            customProperties=custom_properties,
+                        ),
+                        SubTypesClass(typeNames=["Entity", "GeospatialResource"]),
                         DomainsClass(
                             domains=[self._domain_urn],
                             domainAssociations=[
@@ -216,22 +227,6 @@ class GeospatialJsonLdCrosswalk:
                             ],
                         ),
                     ],
-                )
-            )
-
-            outgoing_ids: set[str] = set()
-            for field in (
-                "related_resources",
-                "related_resources_details",
-                "related_mappings",
-                "related_terms",
-            ):
-                outgoing_ids.update(self._refs(record.get(field)))
-            outgoing_urns = sorted(self._term_urn(item) for item in outgoing_ids)
-            proposals.extend(
-                MetadataChangeProposalWrapper.construct_many(
-                    self._term_urn(source_id),
-                    [GlossaryRelatedTermsClass(relatedTerms=outgoing_urns)],
                 )
             )
 
@@ -399,12 +394,19 @@ class GeospatialJsonLdCrosswalk:
         return f"{prefix}-{digest}"
 
     @classmethod
-    def _term_urn(cls, source_id: str) -> str:
-        return f"urn:li:glossaryTerm:{cls._stable_id('hew-geospatial', source_id)}"
-
-    @classmethod
     def _node_urn(cls, source_id: str) -> str:
         return f"urn:li:glossaryNode:{cls._stable_id('hew-category', source_id)}"
+
+    @classmethod
+    def _legacy_term_urn(cls, source_id: str) -> str:
+        return f"urn:li:glossaryTerm:{cls._stable_id('hew-geospatial', source_id)}"
+
+    @staticmethod
+    def _dataset_urn(dataset_name: str) -> str:
+        return (
+            "urn:li:dataset:(urn:li:dataPlatform:linkml,"
+            f"{dataset_name},PROD)"
+        )
 
     @classmethod
     def _is_collection(cls, record: dict[str, Any]) -> bool:

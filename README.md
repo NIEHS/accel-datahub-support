@@ -86,11 +86,12 @@ accel-datahub-linkml-entities hew.yaml --output hew-datahub-mcp.jsonl
 
 `GeospatialJsonLdCrosswalk` converts a JSON-LD document (or document list) into
 a JSON structure containing DataHub MCP proposals. Resource collections become
-glossary nodes; geospatial resources become glossary terms with stable IDs
-derived from JSON-LD `@id`, one optional parent node, their source properties,
-outgoing relationships, and the `Geospatial Data Set` domain. Supply an inline
-context when the document uses a remote `@context`; remote contexts are not
-fetched.
+glossary nodes; geospatial resources become stable LinkML-backed DataHub dataset
+entities in the `Geospatial Data Set` domain, with their JSON-LD properties and
+collection/relationship references preserved as custom properties. Previously
+generated glossary terms for the same resources are marked removed. Supply an
+inline context when the document uses a remote `@context`; remote contexts are
+not fetched.
 
 `DataHubJsonLoader` accepts the crosswalk output and a `DataHubConfig` instance
 to emit the MCP proposals:

@@ -35,6 +35,17 @@ class GeospatialJsonLdCrosswalkTests(unittest.TestCase):
         )
         return json.loads(proposal["aspect"]["value"])
 
+    @staticmethod
+    def _dataset_urn(source_id):
+        digest = hashlib.sha256(source_id.encode()).hexdigest()
+        name = f"hew.GeospatialResource.hew-geospatial-{digest}"
+        return f"urn:li:dataset:(urn:li:dataPlatform:linkml,{name},PROD)"
+
+    @staticmethod
+    def _legacy_term_urn(source_id):
+        digest = hashlib.sha256(source_id.encode()).hexdigest()
+        return f"urn:li:glossaryTerm:hew-geospatial-{digest}"
+
     def test_crosswalks_collection_and_related_resource_documents(self):
         collection_id = "https://example.org/collections/observations"
         first_id = "https://example.org/datasets/temperature"
@@ -70,14 +81,8 @@ class GeospatialJsonLdCrosswalkTests(unittest.TestCase):
         collection_node_id = (
             "hew-category-" + hashlib.sha256(collection_id.encode()).hexdigest()
         )
-        first_urn = (
-            "urn:li:glossaryTerm:hew-geospatial-"
-            + hashlib.sha256(first_id.encode()).hexdigest()
-        )
-        second_urn = (
-            "urn:li:glossaryTerm:hew-geospatial-"
-            + hashlib.sha256(second_id.encode()).hexdigest()
-        )
+        first_urn = self._dataset_urn(first_id)
+        second_urn = self._dataset_urn(second_id)
 
         node = self._aspect(
             datahub_document,
@@ -85,23 +90,48 @@ class GeospatialJsonLdCrosswalkTests(unittest.TestCase):
             "glossaryNodeInfo",
         )
         self.assertEqual(node["name"], "Climate observations")
-        term = self._aspect(datahub_document, first_urn, "glossaryTermInfo")
+        dataset = self._aspect(datahub_document, first_urn, "datasetProperties")
+        self.assertEqual(dataset["name"], "Temperature")
         self.assertEqual(
-            term["parentNode"], f"urn:li:glossaryNode:{collection_node_id}"
+            dataset["customProperties"]["grid_definition"],
+            '{"srid": 4326}',
         )
         self.assertEqual(
-            term["customProperties"]["grid_definition"],
-            '{"srid": 4326}',
+            json.loads(dataset["customProperties"]["collection_urns"]),
+            [f"urn:li:glossaryNode:{collection_node_id}"],
+        )
+        self.assertEqual(
+            json.loads(dataset["customProperties"]["related_resources"]),
+            [second_id],
         )
         self.assertEqual(
             self._aspect(datahub_document, first_urn, "domains")["domains"],
             ["urn:li:domain:geospatial-data-set"],
         )
         self.assertEqual(
-            self._aspect(datahub_document, first_urn, "glossaryRelatedTerms")[
-                "relatedTerms"
-            ],
-            [second_urn],
+            self._aspect(datahub_document, first_urn, "subTypes")["typeNames"],
+            ["Entity", "GeospatialResource"],
+        )
+        legacy_term_urn = self._legacy_term_urn(first_id)
+        retirement = next(
+            proposal
+            for proposal in datahub_document["proposals"]
+            if proposal["entityUrn"] == legacy_term_urn
+            and proposal["aspectName"] == "status"
+        )
+        self.assertEqual(
+            json.loads(retirement["aspect"]["value"]),
+            {"removed": True},
+        )
+        self.assertFalse(
+            any(
+                proposal["aspectName"] == "glossaryTermInfo"
+                and proposal["entityUrn"] in {
+                    self._legacy_term_urn(first_id),
+                    self._legacy_term_urn(second_id),
+                }
+                for proposal in datahub_document["proposals"]
+            )
         )
 
     def test_ids_remain_stable_when_document_metadata_changes(self):
@@ -120,12 +150,12 @@ class GeospatialJsonLdCrosswalkTests(unittest.TestCase):
             {
                 proposal["entityUrn"]
                 for proposal in original_output["proposals"]
-                if proposal["entityType"] == "glossaryTerm"
+                if proposal["entityType"] == "dataset"
             },
             {
                 proposal["entityUrn"]
                 for proposal in updated_output["proposals"]
-                if proposal["entityType"] == "glossaryTerm"
+                if proposal["entityType"] == "dataset"
             },
         )
 
@@ -149,33 +179,39 @@ class GeospatialJsonLdCrosswalkTests(unittest.TestCase):
                 ],
             }
         )
-        source_urn = (
-            "urn:li:glossaryTerm:hew-geospatial-"
-            + hashlib.sha256(source_id.encode()).hexdigest()
-        )
-        target_urn = (
-            "urn:li:glossaryTerm:hew-geospatial-"
-            + hashlib.sha256(target_id.encode()).hexdigest()
-        )
+        source_urn = self._dataset_urn(source_id)
         self.assertEqual(
-            self._aspect(datahub_document, source_urn, "glossaryRelatedTerms")[
-                "relatedTerms"
-            ],
-            [target_urn],
+            json.loads(
+                self._aspect(
+                    datahub_document, source_urn, "datasetProperties"
+                )["customProperties"]["related_resources"]
+            ),
+            [target_id],
         )
 
-    def test_rejects_multiple_glossary_parents_and_remote_contexts(self):
-        with self.assertRaisesRegex(ValueError, "multiple parent nodes"):
-            self.crosswalk.crosswalk(
-                {
-                    "@context": self.context,
-                    "@id": "https://example.org/datasets/ambiguous",
-                    "collection": [
-                        "https://example.org/collections/one",
-                        "https://example.org/collections/two",
-                    ],
-                }
-            )
+    def test_supports_multiple_collections_and_rejects_remote_contexts(self):
+        source_id = "https://example.org/datasets/ambiguous"
+        datahub_document = self.crosswalk.crosswalk(
+            {
+                "@context": self.context,
+                "@id": source_id,
+                "collection": [
+                    "https://example.org/collections/one",
+                    "https://example.org/collections/two",
+                ],
+            }
+        )
+        collection_urns = json.loads(
+            self._aspect(
+                datahub_document,
+                self._dataset_urn(source_id),
+                "datasetProperties",
+            )["customProperties"]["collection_urns"]
+        )
+        self.assertEqual(
+            len(collection_urns),
+            2,
+        )
         with self.assertRaisesRegex(ValueError, "Remote JSON-LD"):
             GeospatialJsonLdCrosswalk().crosswalk(
                 {
@@ -195,11 +231,10 @@ class GeospatialJsonLdCrosswalkTests(unittest.TestCase):
         self.assertEqual(
             self._aspect(
                 datahub_document,
-                "urn:li:glossaryTerm:hew-geospatial-"
-                + hashlib.sha256(
-                    b"https://example.org/datasets/with-inline-context"
-                ).hexdigest(),
-                "glossaryTermInfo",
+                self._dataset_urn(
+                    "https://example.org/datasets/with-inline-context"
+                ),
+                "datasetProperties",
             )["name"],
             "Inline context",
         )
@@ -236,12 +271,16 @@ class DataHubJsonLoaderTests(unittest.TestCase):
         )
         emitted = emitter.emit_mcps.call_args.args[0]
         self.assertTrue(emitted)
+        expected_urn = GeospatialJsonLdCrosswalkTests._dataset_urn(
+            "https://example.org/datasets/one"
+        )
         self.assertEqual(
-            emitted[0].entityUrn,
-            "urn:li:glossaryTerm:hew-geospatial-"
-            + hashlib.sha256(
-                "https://example.org/datasets/one".encode()
-            ).hexdigest(),
+            next(
+                proposal.entityUrn
+                for proposal in emitted
+                if proposal.entityType == "dataset"
+            ),
+            expected_urn,
         )
         emitter.close.assert_called_once_with()
 
