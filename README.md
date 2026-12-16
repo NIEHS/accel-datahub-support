@@ -67,8 +67,12 @@ accel-datahub-linkml-entities /path/to/hew-model/schema/hew.yaml
 accel-datahub-linkml-entities /path/to/hew-model/schema/modules/
 ```
 
-LinkML modules become DataHub domains. LinkML classes become DataHub entity
-datasets, and class-owned or inherited slots become dataset schema properties.
+The schema gets a root DataHub domain, with child domains for its high-level
+resource types (for example Publication, Survey, and Geospatial Data Set);
+YAML modules do not become separate domains. Non-inlined LinkML classes become
+DataHub entity datasets. Class-owned and inherited slots become dataset schema
+properties, while classes used by `inlined` or `inlined_as_list` slots become
+nested record properties.
 Each LinkML enum becomes a glossary node with its permissible values as terms;
 enum-valued schema properties are associated with those terms.
 Use `--output` to write the DataHub metadata proposals as JSON Lines without
@@ -77,3 +81,39 @@ sending them to DataHub:
 ```bash
 accel-datahub-linkml-entities hew.yaml --output hew-datahub-mcp.jsonl
 ```
+
+## Crosswalk geospatial JSON-LD and load DataHub proposals
+
+`GeospatialJsonLdCrosswalk` converts a JSON-LD document (or document list) into
+a JSON structure containing DataHub MCP proposals. Resource collections become
+glossary nodes; geospatial resources become glossary terms with stable IDs
+derived from JSON-LD `@id`, one optional parent node, their source properties,
+outgoing relationships, and the `Geospatial Data Set` domain. Supply an inline
+context when the document uses a remote `@context`; remote contexts are not
+fetched.
+
+`DataHubJsonLoader` accepts the crosswalk output and a `DataHubConfig` instance
+to emit the MCP proposals:
+
+```python
+import json
+
+from accel_datahub.config import DataHubConfig
+from accel_datahub.geospatial_jsonld import (
+    DataHubJsonLoader,
+    GeospatialJsonLdCrosswalk,
+)
+
+with open("hew.context.jsonld", encoding="utf-8") as context_file:
+    context = json.load(context_file)
+
+crosswalk = GeospatialJsonLdCrosswalk(context=context)
+datahub_document = crosswalk.crosswalk(jsonld_document)
+DataHubJsonLoader().load(
+    datahub_document,
+    DataHubConfig(server="https://datahub.example.com/gms", token="..."),
+)
+```
+
+These components are independent of Airflow and can be called from a future
+DAG, operator, or other orchestration layer.

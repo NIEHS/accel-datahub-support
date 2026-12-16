@@ -119,6 +119,163 @@ class LinkMLEntitiesTests(unittest.TestCase):
             )
         )
 
+    def test_inlined_classes_become_nested_record_properties(self) -> None:
+        source = {
+            "id": "https://example.org/hew",
+            "name": "hew",
+            "title": "HEW Catalog",
+            "description": "Catalog of HEW resources.",
+            "classes": {
+                "GeospatialResource": {
+                    "description": "A geospatial dataset.",
+                    "slots": ["title", "resource_type", "grid_definition"],
+                    "slot_usage": {
+                        "resource_type": {
+                            "equals_string": "geospatial_dataset",
+                        }
+                    },
+                },
+                "GridDefinition": {
+                    "description": "A reusable grid definition.",
+                    "slots": ["srid", "row_direction"],
+                },
+            },
+            "slots": {
+                "title": {"range": "string"},
+                "resource_type": {"range": "ResourceTypeEnum"},
+                "grid_definition": {
+                    "range": "GridDefinition",
+                    "inlined": True,
+                },
+                "srid": {"range": "integer"},
+                "row_direction": {"range": "GridRowDirectionEnum"},
+            },
+            "types": {},
+            "enums": {
+                "ResourceTypeEnum": {
+                    "permissible_values": {"geospatial_dataset": None}
+                },
+                "GridRowDirectionEnum": {
+                    "permissible_values": {"top_to_bottom": None}
+                }
+            },
+        }
+
+        mcps = linkml_to_datahub(source)["mcps"]
+        geospatial_urn = (
+            "urn:li:dataset:(urn:li:dataPlatform:linkml,"
+            "hew.GeospatialResource,PROD)"
+        )
+        self.assertFalse(
+            any(
+                proposal.entityUrn.endswith("hew.GridDefinition,PROD)")
+                for proposal in mcps
+                if proposal.entityType == "dataset"
+            )
+        )
+        schema = next(
+            proposal.aspect
+            for proposal in mcps
+            if proposal.entityUrn == geospatial_urn
+            and proposal.aspectName == "schemaMetadata"
+        )
+        fields = {field.fieldPath: field for field in schema.fields}
+        self.assertEqual(
+            fields["grid_definition"].type.type.__class__.__name__,
+            "RecordTypeClass",
+        )
+        self.assertIn("grid_definition.srid", fields)
+        self.assertIn("grid_definition.row_direction", fields)
+        self.assertIsNotNone(fields["grid_definition.row_direction"].glossaryTerms)
+        domain_urns = {
+            proposal.entityUrn
+            for proposal in mcps
+            if proposal.entityType == "domain"
+            and proposal.aspectName == "domainKey"
+        }
+        self.assertEqual(
+            domain_urns,
+            {
+                "urn:li:domain:hew-catalog",
+                "urn:li:domain:geospatial-data-set",
+            },
+        )
+
+    def test_creates_domains_for_high_level_resource_types(self) -> None:
+        source = {
+            "id": "https://example.org/hew",
+            "name": "hew",
+            "title": "HEW Catalog",
+            "classes": {
+                "HEWResource": {
+                    "abstract": True,
+                    "slots": ["resource_type"],
+                },
+                "LiteratureResource": {
+                    "is_a": "HEWResource",
+                    "slot_usage": {
+                        "resource_type": {
+                            "equals_string": "literature",
+                        }
+                    },
+                },
+                "SurveyInstrument": {
+                    "is_a": "HEWResource",
+                    "slot_usage": {
+                        "resource_type": {
+                            "equals_string": "survey_instrument",
+                        }
+                    },
+                },
+                "GeospatialResource": {
+                    "is_a": "HEWResource",
+                    "slot_usage": {
+                        "resource_type": {
+                            "equals_string": "geospatial_dataset",
+                        }
+                    },
+                },
+            },
+            "slots": {
+                "resource_type": {"range": "ResourceTypeEnum"},
+            },
+            "types": {},
+            "enums": {
+                "ResourceTypeEnum": {
+                    "permissible_values": {
+                        "literature": None,
+                        "survey_instrument": None,
+                        "geospatial_dataset": None,
+                    }
+                }
+            },
+        }
+
+        mcps = linkml_to_datahub(source)["mcps"]
+        expected_domains = {
+            "LiteratureResource": "urn:li:domain:publication",
+            "SurveyInstrument": "urn:li:domain:survey",
+            "GeospatialResource": "urn:li:domain:geospatial-data-set",
+        }
+        domain_names = {
+            proposal.entityUrn: proposal.aspect.name
+            for proposal in mcps
+            if proposal.aspectName == "domainProperties"
+        }
+        for class_name, domain_urn in expected_domains.items():
+            dataset_urn = (
+                "urn:li:dataset:(urn:li:dataPlatform:linkml,"
+                f"hew.{class_name},PROD)"
+            )
+            domains = next(
+                proposal.aspect.domains
+                for proposal in mcps
+                if proposal.entityUrn == dataset_urn
+                and proposal.aspectName == "domains"
+            )
+            self.assertEqual(domains, [domain_urn])
+            self.assertIn(domain_urn, domain_names)
+
     def test_processes_all_module_files_from_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)

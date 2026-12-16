@@ -14,6 +14,18 @@ import yaml
 
 from accel_datahub.config import DataHubConfig
 
+_RESOURCE_DOMAIN_NAMES = {
+    "literature": "Publication",
+    "survey_instrument": "Survey",
+    "survey_dataset": "Survey",
+    "geospatial_dataset": "Geospatial Data Set",
+    "cohort": "Cohort",
+    "software_code_library": "Software",
+    "model": "Model",
+    "tool": "Tool",
+    "resource_collection": "Resource Collection",
+}
+
 
 def _slug(value: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "-", value.strip()).strip("-").lower()
@@ -147,33 +159,40 @@ def _effective_slots(
     classes: dict[str, Any],
     slots: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
-    definition = classes[class_name]
-    inherited: dict[str, dict[str, Any]] = {}
-    parent = definition.get("is_a")
-    while isinstance(parent, str) and parent in classes:
-        parent_definition = classes[parent]
-        for slot_name in parent_definition.get("slots", []) or []:
-            if slot_name not in inherited:
-                inherited_slot = slots.get(slot_name, {})
-                if isinstance(inherited_slot, dict):
-                    inherited[slot_name] = dict(inherited_slot)
-        parent = parent_definition.get("is_a")
+    def collect(
+        name: str,
+        ancestors: frozenset[str],
+    ) -> dict[str, dict[str, Any]]:
+        if name in ancestors:
+            raise ValueError(f"Class inheritance cycle detected at {name!r}")
+        definition = classes[name]
+        effective: dict[str, dict[str, Any]] = {}
+        bases = definition.get("mixins", []) or []
+        if not isinstance(bases, list):
+            raise ValueError(f"Class {name!r} mixins must be a list")
+        parent = definition.get("is_a")
+        if isinstance(parent, str):
+            bases = [parent, *bases]
+        for base in bases:
+            if isinstance(base, str) and base in classes:
+                effective.update(collect(base, ancestors | {name}))
 
-    effective = dict(inherited)
-    for slot_name in definition.get("slots", []) or []:
-        if not isinstance(slot_name, str):
-            continue
-        slot_definition = slots.get(slot_name, {})
-        effective[slot_name] = (
-            dict(slot_definition) if isinstance(slot_definition, dict) else {}
-        )
+        for slot_name in definition.get("slots", []) or []:
+            if not isinstance(slot_name, str):
+                continue
+            slot_definition = slots.get(slot_name, {})
+            effective[slot_name] = (
+                dict(slot_definition) if isinstance(slot_definition, dict) else {}
+            )
 
-    slot_usage = definition.get("slot_usage", {})
-    if isinstance(slot_usage, dict):
-        for slot_name, usage in slot_usage.items():
-            if slot_name in effective and isinstance(usage, dict):
-                effective[slot_name].update(usage)
-    return effective
+        slot_usage = definition.get("slot_usage", {})
+        if isinstance(slot_usage, dict):
+            for slot_name, usage in slot_usage.items():
+                if isinstance(usage, dict):
+                    effective.setdefault(slot_name, {}).update(usage)
+        return effective
+
+    return collect(class_name, frozenset())
 
 
 def _field_type(
@@ -198,24 +217,31 @@ def _field_type(
     return "STRING"
 
 
-def _datahub_field_type(field_type: str):
+def _datahub_field_type(field_type: str, nested_type: str | None = None):
     from datahub.metadata.schema_classes import (
         ArrayTypeClass,
         BooleanTypeClass,
         DateTypeClass,
         EnumTypeClass,
         NumberTypeClass,
+        RecordTypeClass,
         SchemaFieldDataTypeClass,
         StringTypeClass,
     )
 
+    if field_type == "ARRAY":
+        return SchemaFieldDataTypeClass(
+            type=ArrayTypeClass(
+                nestedType=[nested_type] if nested_type is not None else None
+            )
+        )
     constructors = {
         "STRING": StringTypeClass,
         "NUMBER": NumberTypeClass,
         "BOOLEAN": BooleanTypeClass,
         "DATE": DateTypeClass,
         "ENUM": EnumTypeClass,
-        "ARRAY": ArrayTypeClass,
+        "RECORD": RecordTypeClass,
     }
     return SchemaFieldDataTypeClass(type=constructors[field_type]())
 
@@ -277,7 +303,6 @@ def linkml_to_datahub(source: dict[str, Any]) -> dict[str, list[Any]]:
     classes = source["classes"]
     slots = source["slots"]
     enums = source["enums"]
-    documents = source.get("_documents", {})
 
     mcps: list[Any] = []
     from datahub.emitter.mcp import MetadataChangeProposalWrapper
@@ -339,98 +364,150 @@ def linkml_to_datahub(source: dict[str, Any]) -> dict[str, list[Any]]:
             term_urns.append(term_urn)
         enum_term_urns[enum_name] = term_urns
 
-    module_paths = source.get("_module_paths")
-    if module_paths is None:
-        entry_path = source.get("_entry_path")
-        module_paths = {path for path in documents if path != entry_path}
-    module_documents: list[tuple[Path, dict[str, Any]]] = [
-        (path, document)
-        for path, document in documents.items()
-        if path in module_paths
-    ]
+    fallback_domain_name = (
+        _text(source.get("title")) or _text(source.get("name")) or "HEW"
+    )
+    fallback_domain_id = _slug(fallback_domain_name)
+    fallback_domain_urn = f"urn:li:domain:{fallback_domain_id}"
+    mcps.extend(
+        MetadataChangeProposalWrapper.construct_many(
+            fallback_domain_urn,
+            [
+                DomainKeyClass(id=fallback_domain_id),
+                DomainPropertiesClass(
+                    name=fallback_domain_name,
+                    description=_text(source.get("description")),
+                    customProperties={
+                        "linkml_id": _text(source.get("id")),
+                        "linkml_name": _text(source.get("name")),
+                        "linkml_version": _text(source.get("version")),
+                    },
+                ),
+            ],
+        )
+    )
 
     domain_by_class: dict[str, str] = {}
-    for path, document in module_documents:
-        module_name = (
-            _text(document.get("title"))
-            or _text(document.get("name"))
-            or path.stem
+    resource_domains: dict[str, dict[str, Any]] = {}
+    for class_name, definition in classes.items():
+        if not isinstance(definition, dict):
+            continue
+        resource_type = _effective_slots(class_name, classes, slots).get(
+            "resource_type", {}
+        ).get("equals_string")
+        if class_name == "DatasetResource" and not resource_type:
+            resource_type = "dataset"
+        if not isinstance(resource_type, str):
+            continue
+        domain_name = _RESOURCE_DOMAIN_NAMES.get(
+            resource_type,
+            " ".join(part.capitalize() for part in resource_type.split("_")),
         )
-        domain_id = _slug(module_name)
+        domain_id = _slug(domain_name)
         domain_urn = f"urn:li:domain:{domain_id}"
+        domain_by_class[class_name] = domain_urn
+        entry = resource_domains.setdefault(
+            domain_id,
+            {
+                "name": domain_name,
+                "resource_types": set(),
+                "classes": set(),
+            },
+        )
+        entry["resource_types"].add(resource_type)
+        entry["classes"].add(class_name)
+
+    for domain_id, domain in resource_domains.items():
+        domain_urn = f"urn:li:domain:{domain_id}"
+        class_names = sorted(domain["classes"])
         mcps.extend(
             MetadataChangeProposalWrapper.construct_many(
                 domain_urn,
                 [
                     DomainKeyClass(id=domain_id),
                     DomainPropertiesClass(
-                        name=module_name,
-                        description=_text(document.get("description")),
+                        name=domain["name"],
+                        description=f"HEW {domain['name'].lower()} resources.",
+                        parentDomain=fallback_domain_urn,
                         customProperties={
-                            "linkml_id": _text(document.get("id")),
-                            "linkml_name": _text(document.get("name")),
-                            "linkml_version": _text(document.get("version")),
-                        },
-                    ),
-                ],
-            )
-        )
-        for class_name in (document.get("classes") or {}).keys():
-            domain_by_class[class_name] = domain_urn
-
-    fallback_domain_name = (
-        _text(source.get("title")) or _text(source.get("name")) or "HEW"
-    )
-    fallback_domain_id = _slug(fallback_domain_name)
-    fallback_domain_urn = f"urn:li:domain:{fallback_domain_id}"
-    if source.get("_entry_path") is not None or any(
-        path.name == "hew.yaml" for path in documents
-    ):
-        mcps.extend(
-            MetadataChangeProposalWrapper.construct_many(
-                fallback_domain_urn,
-                [
-                    DomainKeyClass(id=fallback_domain_id),
-                    DomainPropertiesClass(
-                        name=fallback_domain_name,
-                        description=_text(source.get("description")),
-                        customProperties={
-                            "linkml_id": _text(source.get("id")),
-                            "linkml_name": _text(source.get("name")),
-                            "linkml_version": _text(source.get("version")),
+                            "linkml_resource_types": ", ".join(
+                                sorted(domain["resource_types"])
+                            ),
+                            "linkml_classes": ", ".join(class_names),
                         },
                     ),
                 ],
             )
         )
 
-    for class_name, definition in classes.items():
-        if not isinstance(definition, dict) or definition.get("mixin"):
-            continue
-        entity_name = f"hew.{class_name}"
-        dataset_name = entity_name
-        dataset_urn = (
-            f"urn:li:dataset:(urn:li:dataPlatform:linkml,{dataset_name},PROD)"
+    composite_classes = {
+        slot_definition.get("range")
+        for class_name in classes
+        for slot_definition in _effective_slots(class_name, classes, slots).values()
+        if isinstance(slot_definition.get("range"), str)
+        and slot_definition.get("range") in classes
+        and (
+            slot_definition.get("inlined")
+            or slot_definition.get("inlined_as_list")
         )
-        description = _text(definition.get("description"))
-        custom_properties = {
-            "linkml_class": class_name,
-            "linkml_schema": _text(source.get("id")),
-        }
-        if definition.get("is_a"):
-            custom_properties["linkml_is_a"] = str(definition["is_a"])
-        if definition.get("class_uri"):
-            custom_properties["linkml_class_uri"] = str(definition["class_uri"])
+    }
 
+    def schema_fields_for_class(
+        class_name: str,
+        prefix: str = "",
+        ancestors: frozenset[str] = frozenset(),
+    ) -> list[Any]:
         fields: list[Any] = []
         for slot_name, slot_definition in _effective_slots(
             class_name, classes, slots
         ).items():
+            field_path = f"{prefix}.{slot_name}" if prefix else slot_name
             range_name = slot_definition.get("range")
+            inline_class = (
+                range_name
+                if isinstance(range_name, str)
+                and range_name in classes
+                and (
+                    slot_definition.get("inlined")
+                    or slot_definition.get("inlined_as_list")
+                )
+                else None
+            )
+            if inline_class is not None:
+                is_array = bool(
+                    slot_definition.get("multivalued")
+                    or slot_definition.get("inlined_as_list")
+                )
+                fields.append(
+                    SchemaFieldClass(
+                        fieldPath=field_path,
+                        type=_datahub_field_type(
+                            "ARRAY", "RECORD"
+                        )
+                        if is_array
+                        else _datahub_field_type("RECORD"),
+                        nativeDataType=str(range_name),
+                        nullable=not bool(slot_definition.get("required")),
+                        description=_text(slot_definition.get("description"))
+                        or None,
+                        recursive=inline_class in ancestors,
+                    )
+                )
+                if inline_class not in ancestors:
+                    fields.extend(
+                        schema_fields_for_class(
+                            inline_class,
+                            field_path,
+                            ancestors | {inline_class},
+                        )
+                    )
+                continue
+
             field_type = _field_type(range_name, enums)
-            native_type = str(range_name) if range_name is not None else "string"
-            if slot_definition.get("multivalued"):
-                field_type = "ARRAY"
+            is_array = bool(
+                slot_definition.get("multivalued")
+                or slot_definition.get("inlined_as_list")
+            )
             field_glossary_terms = (
                 enum_term_urns.get(range_name)
                 if isinstance(range_name, str)
@@ -438,9 +515,11 @@ def linkml_to_datahub(source: dict[str, Any]) -> dict[str, list[Any]]:
             )
             fields.append(
                 SchemaFieldClass(
-                    fieldPath=slot_name,
-                    type=_datahub_field_type(field_type),
-                    nativeDataType=native_type,
+                    fieldPath=field_path,
+                    type=_datahub_field_type("ARRAY", field_type)
+                    if is_array
+                    else _datahub_field_type(field_type),
+                    nativeDataType=str(range_name) if range_name is not None else "string",
                     nullable=not bool(slot_definition.get("required")),
                     description=_text(slot_definition.get("description")) or None,
                     isPartOfKey=bool(slot_definition.get("identifier")),
@@ -460,6 +539,32 @@ def linkml_to_datahub(source: dict[str, Any]) -> dict[str, list[Any]]:
                     ),
                 )
             )
+        return fields
+
+    for class_name, definition in classes.items():
+        if (
+            not isinstance(definition, dict)
+            or definition.get("mixin")
+            or definition.get("abstract")
+            or class_name in composite_classes
+        ):
+            continue
+        entity_name = f"hew.{class_name}"
+        dataset_name = entity_name
+        dataset_urn = (
+            f"urn:li:dataset:(urn:li:dataPlatform:linkml,{dataset_name},PROD)"
+        )
+        description = _text(definition.get("description"))
+        custom_properties = {
+            "linkml_class": class_name,
+            "linkml_schema": _text(source.get("id")),
+        }
+        if definition.get("is_a"):
+            custom_properties["linkml_is_a"] = str(definition["is_a"])
+        if definition.get("class_uri"):
+            custom_properties["linkml_class_uri"] = str(definition["class_uri"])
+
+        fields = schema_fields_for_class(class_name, ancestors=frozenset({class_name}))
 
         raw_schema = yaml.safe_dump(
             {"class": class_name, "slots": _effective_slots(class_name, classes, slots)},
@@ -467,8 +572,6 @@ def linkml_to_datahub(source: dict[str, Any]) -> dict[str, list[Any]]:
             allow_unicode=True,
         )
         schema_hash = hashlib.sha1(raw_schema.encode("utf-8")).hexdigest()
-        domain_urn = domain_by_class.get(class_name, fallback_domain_urn)
-
         mcps.extend(
             MetadataChangeProposalWrapper.construct_many(
                 dataset_urn,
@@ -485,9 +588,17 @@ def linkml_to_datahub(source: dict[str, Any]) -> dict[str, list[Any]]:
                     ),
                     SubTypesClass(typeNames=["Entity"]),
                     DomainsClass(
-                        domains=[domain_urn],
+                        domains=[
+                            domain_by_class.get(class_name, fallback_domain_urn)
+                        ],
                         domainAssociations=[
-                            DomainAssociationClass(domain=domain_urn, context="LinkML")
+                            DomainAssociationClass(
+                                domain=domain_by_class.get(
+                                    class_name,
+                                    fallback_domain_urn,
+                                ),
+                                context="LinkML",
+                            )
                         ],
                     ),
                     SchemaMetadataClass(
