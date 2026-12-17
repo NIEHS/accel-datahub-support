@@ -118,3 +118,32 @@ DataHubJsonLoader().load(
 
 These components are independent of Airflow and can be called from a future
 DAG, operator, or other orchestration layer.
+
+## Crosswalk HEW publication JSON-LD and load DataHub proposals
+
+`PublicationJsonLdCrosswalk` converts HEW `LiteratureResource` JSON-LD records
+(including records wrapped in the Accelerator `data` envelope) into stable
+DataHub dataset proposals in the `urn:li:domain:publication` domain. JSON-LD
+fields not mapped to the dataset name or description are retained as custom
+properties. Pass an inline HEW context when the record uses a remote
+`@context`; remote contexts are not fetched. The existing `DataHubJsonLoader`
+loads these proposals as well as geospatial proposals:
+
+```python
+import json
+
+from accel_datahub.config import DataHubConfig
+from accel_datahub.geospatial_jsonld import DataHubJsonLoader
+from accel_datahub.publication_jsonld import PublicationJsonLdCrosswalk
+
+with open("hew.context.jsonld", encoding="utf-8") as context_file:
+    context = json.load(context_file)
+
+datahub_document = PublicationJsonLdCrosswalk(context=context).crosswalk(
+    hew_publication_jsonld
+)
+DataHubJsonLoader().load(
+    datahub_document,
+    DataHubConfig(server="https://datahub.example.com/gms", token="..."),
+)
+```
